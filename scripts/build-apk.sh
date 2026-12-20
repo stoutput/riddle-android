@@ -120,7 +120,7 @@ find "$APP/src" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 javac \
   -source 8 -target 8 \
   -encoding UTF-8 \
-  -bootclasspath "$ANDROID_JAR" \
+  -bootclasspath "$BUILD_TOOLS/core-lambda-stubs.jar:$ANDROID_JAR" \
   -classpath "$ANDROID_JAR" \
   -d "$OUT/classes" \
   -Xlint:-options \

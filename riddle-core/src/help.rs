@@ -121,11 +121,11 @@ const BODY_ANDROID: &[&str] = &[
     "\"show me what I wrote about...\"",
     "and the page will rise again.",
     "",
-    "Use the eraser tip, or the",
-    "eraser in the toolbar, to rub ink out.",
+    "Flip the marker or use its eraser button.",
+    "Write with the pen or your finger.",
     "",
     "A large ? summons this guide.",
-    "Hold the pen still to open settings.",
+    "Press and hold to open settings.",
 ];
 /// Windowed mode: AppLoad owns the window and xochitl owns the button.
 const BODY_WINDOWED: &[&str] = &[

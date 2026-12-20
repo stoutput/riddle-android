@@ -2,7 +2,7 @@
 name = "riddle"
 # Ported from upstream 0.3.0. This number is this repository's own: releasing
 # means bumping it and pushing to main (see .github/workflows/release.yml).
-version = "0.4.0"
+version = "0.4.17"
 edition = "2021"
 license = "MIT"
 description = "The diary of Tom Riddle — Android port"

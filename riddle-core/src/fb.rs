@@ -24,6 +24,12 @@ impl BBox {
     pub fn is_empty(&self) -> bool {
         self.x0 > self.x1
     }
+    pub fn union(&mut self, other: BBox) {
+        if !other.is_empty() {
+            self.add(other.x0, other.y0, 0);
+            self.add(other.x1, other.y1, 0);
+        }
+    }
     pub fn add(&mut self, x: i32, y: i32, margin: i32) {
         self.x0 = self.x0.min(x - margin).max(0);
         self.y0 = self.y0.min(y - margin).max(0);
@@ -38,4 +44,8 @@ impl BBox {
             self.y1 - self.y0 + 1,
         )
     }
+}
+
+impl Default for BBox {
+    fn default() -> Self { Self::empty() }
 }

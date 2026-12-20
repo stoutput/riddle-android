@@ -26,6 +26,25 @@ impl Ink {
         &self.strokes
     }
 
+    /// Count movement within finished strokes, ignoring nib width, repeated
+    /// samples at rest and the distance between unrelated taps.
+    pub fn enough_to_submit(&self) -> bool {
+        let mut remaining = 24;
+        for stroke in &self.strokes {
+            let mut bounds = BBox::empty();
+            for &(x, y, _) in stroke {
+                bounds.add(x, y, 0);
+                if (bounds.x1 - bounds.x0).max(bounds.y1 - bounds.y0) >= remaining {
+                    return true;
+                }
+            }
+            if !bounds.is_empty() {
+                remaining -= (bounds.x1 - bounds.x0).max(bounds.y1 - bounds.y0);
+            }
+        }
+        false
+    }
+
     pub fn clear(&mut self) {
         self.strokes.clear();
         self.current.clear();
@@ -62,21 +81,26 @@ impl Ink {
             surf.stamp(x, y, r, WHITE);
         }
         dirty.add(x, y, r + 2);
-        self.forget_near(x, y, r);
+        let (px, py) = self.last_erase.unwrap_or((x, y));
+        self.forget_along(px, py, x, y, r);
         self.last_erase = Some((x, y));
         dirty
     }
 
-    /// Remove committed stroke points within `r` of (x, y); split strokes that
+    /// Remove committed stroke points within `r` of the eraser's path; split strokes that
     /// are erased through the middle, and recompute the ink bbox.
-    fn forget_near(&mut self, x: i32, y: i32, r: i32) {
-        let r2 = (r + 2) * (r + 2);
+    fn forget_along(&mut self, x0: i32, y0: i32, x: i32, y: i32, r: i32) {
+        let (dx, dy) = ((x - x0) as f64, (y - y0) as f64);
+        let length2 = dx * dx + dy * dy;
+        let r2 = ((r + 2) * (r + 2)) as f64;
         let mut kept: Vec<Vec<(i32, i32, i32)>> = Vec::new();
         for stroke in self.strokes.drain(..) {
             let mut seg: Vec<(i32, i32, i32)> = Vec::new();
             for p in stroke {
-                let (dx, dy) = (p.0 - x, p.1 - y);
-                if dx * dx + dy * dy <= r2 {
+                let (px, py) = ((p.0 - x0) as f64, (p.1 - y0) as f64);
+                let t = if length2 == 0.0 { 0.0 } else { ((px * dx + py * dy) / length2).clamp(0.0, 1.0) };
+                let (dist_x, dist_y) = (px - t * dx, py - t * dy);
+                if dist_x * dist_x + dist_y * dist_y <= r2 {
                     if !seg.is_empty() {
                         kept.push(std::mem::take(&mut seg));
                     }
@@ -108,7 +132,7 @@ impl Ink {
     /// Crops to the ink bounding box and box-downscales so the long side stays
     /// ≤ 800px (at least 2x): the model reads handwriting fine at that scale,
     /// and image pixels are the dominant vision-token / latency cost.
-    pub fn to_png(&self, surf: &Surface, path: &str) -> std::io::Result<()> {
+    pub fn to_png(&self, surf: &Surface) -> std::io::Result<Vec<u8>> {
         if self.bbox.is_empty() {
             return Err(std::io::Error::other("no ink"));
         }
@@ -133,8 +157,8 @@ impl Ink {
             }
         }
 
-        let file = std::fs::File::create(path)?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, w as u32, h as u32);
         enc.set_color(png::ColorType::Grayscale);
         enc.set_depth(png::BitDepth::Eight);
         // Fast deflate: encode time matters more than a few KB on the tablet.
@@ -143,7 +167,8 @@ impl Ink {
         writer
             .write_image_data(&gray)
             .map_err(std::io::Error::other)?;
-        Ok(())
+        writer.finish().map_err(std::io::Error::other)?;
+        Ok(bytes)
     }
 }
 
@@ -218,6 +243,20 @@ mod tests {
         assert!(!ink.is_empty());
         ink.erase_point(&mut s, 102, 100, 30);
         assert!(ink.stroke_list().is_empty());
+        assert!(ink.bbox.is_empty());
+    }
+
+    #[test]
+    fn a_fast_eraser_sweep_forgets_points_between_samples() {
+        let (_buf, mut s) = surf();
+        let mut ink = Ink::new();
+        for x in (80..=240).step_by(10) {
+            ink.pen_point(&mut s, x, 100, 3);
+        }
+        ink.pen_up();
+        ink.erase_point(&mut s, 70, 100, 22);
+        ink.erase_point(&mut s, 250, 100, 22);
+        assert!(ink.is_empty());
         assert!(ink.bbox.is_empty());
     }
 }

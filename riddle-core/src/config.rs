@@ -3,8 +3,8 @@
 //!
 //! On the tablet, upstream read everything from the process environment
 //! (`oracle.env` sourced by the AppLoad launch script). An APK has no such
-//! launcher, so the settings screen owns these values: the activity writes the
-//! key=value store to a file in its own data directory before library init,
+//! launcher, so the settings screen owns these values: the activity passes the
+//! key=value store in memory before library init,
 //! and this module reads it once into a process-global table.
 //!
 //! Keeping the file format as `KEY=value` (one pair per line) means the store
@@ -12,10 +12,9 @@
 //! anyone who knows `oracle.env` already knows what these keys mean.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
-static CONFIG: OnceLock<Config> = OnceLock::new();
+static CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
 
 pub struct Config {
     values: HashMap<String, String>,
@@ -53,26 +52,23 @@ impl Config {
     }
 }
 
-/// Load the store from `path` and install it process-globally.
+/// Load the store from the in-memory settings and install it process-globally.
 ///
 /// Called once by the JNI layer at startup. A missing or unreadable file is
 /// not an error: the diary opens with no oracle configured and says so on the
 /// page, exactly as upstream did with no API key.
-pub fn init_from_file(path: &str) {
-    let cfg = std::fs::read_to_string(Path::new(path))
-        .map(|t| Config::parse(&t))
-        .unwrap_or_else(|_| Config::empty());
-    let _ = CONFIG.set(cfg);
+pub fn init_from_text(text: &str, data_dir: &str, cache_dir: &str) {
+    let mut cfg = Config::parse(text);
+    // Android supplies these writable private locations separately from the
+    // user's settings. The engine reads both through this map.
+    cfg.values.insert("RIDDLE_DATA_DIR".into(), data_dir.into());
+    cfg.values.insert("RIDDLE_CACHE_DIR".into(), cache_dir.into());
+    *CONFIG.get_or_init(|| RwLock::new(Config::empty())).write().unwrap_or_else(|e| e.into_inner()) = cfg;
 }
 
-/// The installed configuration. Panics only if called before `init_from_file`,
-/// which the JNI entry point guarantees.
-pub fn get() -> &'static Config {
-    CONFIG.get().unwrap_or_else(|| {
-        // Defensive: rather than panic inside a JNI callback (which would
-        // abort the process), fall back to an empty config.
-        CONFIG.get_or_init(Config::empty)
-    })
+/// Read the current settings, including during host-side tests.
+fn get() -> std::sync::RwLockReadGuard<'static, Config> {
+    CONFIG.get_or_init(|| RwLock::new(Config::empty())).read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Convenience: `RIDDLE_*` lookup used across the ported modules.

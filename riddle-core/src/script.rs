@@ -7,6 +7,8 @@ use ab_glyph::{Font, FontRef, Glyph, PxScale, ScaleFont};
 pub struct Line {
     pub width: usize,
     pub height: usize,
+    pub coverage: Vec<u8>,
+    pub top: i32,
     /// Bit mask of inked pixels, row-major.
     pub mask: Vec<bool>,
 }
@@ -28,24 +30,67 @@ pub fn rasterize_line(font: &FontRef, text: &str, px: f32) -> Line {
         glyphs.push(g);
         prev = Some(id);
     }
-    let width = (caret.ceil() as usize + 4).max(1);
-    let height = (scaled.height().ceil() as usize + 4).max(1);
-    let mut mask = vec![false; width * height];
-    for g in glyphs {
-        if let Some(outline) = font.outline_glyph(g) {
-            let bounds = outline.px_bounds();
-            outline.draw(|x, y, cov| {
-                if cov > 0.5 {
-                    let px_x = bounds.min.x as i32 + x as i32;
-                    let px_y = bounds.min.y as i32 + y as i32;
-                    if px_x >= 0 && px_y >= 0 && (px_x as usize) < width && (px_y as usize) < height {
-                        mask[px_y as usize * width + px_x as usize] = true;
-                    }
-                }
-            });
+    // Script capitals and swashes can extend outside the advance box.
+    let outlines: Vec<_> = glyphs.into_iter().filter_map(|g| font.outline_glyph(g)).collect();
+    let (mut left, mut top) = (0, 0);
+    let (mut right, mut bottom) = (caret.ceil() as i32 + 4, scaled.height().ceil() as i32 + 4);
+    for outline in &outlines {
+        let bounds = outline.px_bounds();
+        left = left.min(bounds.min.x as i32 - 1);
+        top = top.min(bounds.min.y as i32 - 1);
+        right = right.max(bounds.max.x as i32 + 1);
+        bottom = bottom.max(bounds.max.y as i32 + 1);
+    }
+    let width = (right - left) as usize;
+    let height = (bottom - top) as usize;
+    let mut coverage = vec![0u8; width * height];
+    for outline in outlines {
+        let origin = outline.px_bounds().min;
+        outline.draw(|x, y, cov| {
+            let col = (origin.x as i32 - left) as usize + x as usize;
+            let row = (origin.y as i32 - top) as usize + y as usize;
+            let alpha = &mut coverage[row * width + col];
+            *alpha = (*alpha).max((cov * 255.0).round() as u8);
+        });
+    }
+    let mask = coverage.iter().map(|&a| a >= 128).collect();
+    Line { width, height, mask, coverage, top }
+}
+
+pub type InkStep = Vec<(i32, i32, u8)>;
+
+/// Use the skeleton only as a clock. Flood outwards from all pen positions
+/// together so every covered pixel belongs to exactly one animation step.
+pub fn ink_steps(mut line: Line, x0: i32, y0: i32) -> Vec<InkStep> {
+    thin(&mut line);
+    let w = line.width;
+    let mut owners = vec![usize::MAX; line.coverage.len()];
+    let mut queue = std::collections::VecDeque::new();
+    let mut steps = Vec::new();
+    for (x, y) in trace(&line).into_iter().flatten() {
+        let i = y as usize * w + x as usize;
+        owners[i] = steps.len();
+        steps.push(Vec::new());
+        queue.push_back(i);
+    }
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % w, i / w);
+        steps[owners[i]].push((x0 + x as i32, y0 + line.top + y as i32, line.coverage[i]));
+        // The raster has a one-pixel clear border on all sides.
+        for j in [i-w, i+1, i+w, i-1, i-w-1, i-w+1, i+w-1, i+w+1] {
+            if line.coverage[j] != 0 && owners[j] == usize::MAX {
+                owners[j] = owners[i];
+                queue.push_back(j);
+            }
         }
     }
-    Line { width, height, mask }
+    // Preserve detached dots even when thinning removes the entire component.
+    for (i, &alpha) in line.coverage.iter().enumerate() {
+        if alpha != 0 && owners[i] == usize::MAX {
+            steps.push(vec![(x0 + (i % w) as i32, y0 + line.top + (i / w) as i32, alpha)]);
+        }
+    }
+    steps
 }
 
 /// Measure the advance width of text at `px` without rasterizing.
@@ -187,9 +232,7 @@ pub fn trace(line: &Line) -> Vec<Vec<(i32, i32)>> {
                 None => break,
             }
         }
-        if path.len() >= 3 {
-            strokes.push(path);
-        }
+        strokes.push(path);
     }
     strokes.sort_by_key(|s| s.iter().map(|&(x, _)| x).min().unwrap_or(0));
     strokes
@@ -219,6 +262,23 @@ pub fn wrap(font: &FontRef, text: &str, px: f32, max_px: f32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_reproduces_every_glyph_pixel_once() {
+        let font = FontRef::try_from_slice(include_bytes!("../fonts/DancingScript.ttf")).unwrap();
+        for size in [54.0, 96.0] {
+            let line = rasterize_line(&font, "Jill, i.j.!? Qgy (coffee) 123...", size);
+            let expected = line.coverage.clone();
+            let mut actual = vec![0; expected.len()];
+            let (w, top) = (line.width, line.top);
+            for (x, y, alpha) in ink_steps(line, 12, 35).into_iter().flatten() {
+                let index = (y - 35 - top) as usize * w + (x - 12) as usize;
+                assert_eq!(actual[index], 0);
+                actual[index] = alpha;
+            }
+            assert!(actual == expected);
+        }
+    }
 
     #[test]
     fn pipeline_produces_strokes() {

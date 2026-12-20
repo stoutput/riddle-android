@@ -21,7 +21,6 @@ struct TestHost {
 }
 
 impl Host for TestHost {
-    fn on_open_settings(&self) {}
     fn request_repaint(&self) {}
     fn log(&self, msg: &str) {
         self.logs.borrow_mut().push(msg.to_string());

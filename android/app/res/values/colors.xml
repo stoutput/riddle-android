@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="accent">#ff00695c</color>
+    <color name="delete">#ffc62828</color>
+    <color name="divider">#ffe0e0e0</color>
+    <color name="ink_disabled">#ffbdbdbd</color>
+    <color name="ink_primary">#ff212121</color>
+    <color name="ink_secondary">#ff616161</color>
+    <color name="outline">#ffcfd8dc</color>
+    <color name="page">#ffffffff</color>
+    <color name="primary">#ff37474f</color>
+    <color name="ripple">#33000000</color>
+    <color name="scrim">#66000000</color>
+    <color name="selected">#ffeeeeee</color>
+    <color name="toolbar">#fff5f5f5</color>
+</resources>

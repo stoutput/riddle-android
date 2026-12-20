@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "riddle"
-version = "0.4.0"
+version = "0.4.17"
 dependencies = [
  "ab_glyph",
  "jni",

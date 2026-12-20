@@ -14,7 +14,7 @@
     <string name="engine_failed">The diary could not open. Check the log for details:\n\nadb logcat -s riddle</string>
 
     <!-- Settings -->
-    <string name="settings_oracle_heading">The oracle</string>
+    <string name="settings_oracle_heading">Oracles</string>
     <string name="settings_oracle_help">The diary reads your handwriting and sends it to a vision model, then writes the reply back by hand. Any OpenAI-compatible endpoint works. Without a key the diary still opens, but it cannot answer.</string>
     <string name="settings_api_key">API key</string>
     <string name="settings_api_key_hint">sk-…</string>
@@ -41,4 +41,36 @@
     <string name="settings_forget_help">Deletes every remembered page from this device. The diary cannot get them back.</string>
     <string name="settings_forget_confirm">Delete every remembered page? This cannot be undone.</string>
     <string name="settings_forgotten">The diary has forgotten.</string>
+    <string name="oracle_add">Add a new oracle</string>
+    <string name="oracle_delete">Delete</string>
+    <string name="oracle_delete_confirm">Delete this oracle? Its endpoint and key are removed from this device.</string>
+    <string name="oracle_edit">Change this oracle</string>
+    <string name="oracle_edit_title">Change oracle</string>
+    <string name="oracle_endpoint">Endpoint URL</string>
+    <string name="oracle_endpoint_hint">https://api.openai.com/v1</string>
+    <string name="oracle_is_default">Default oracle</string>
+    <string name="oracle_key">API key</string>
+    <string name="oracle_key_hide">Hide the key again</string>
+    <string name="oracle_key_hint">sk-…</string>
+    <string name="oracle_key_new_hint">sk-…</string>
+    <string name="oracle_key_replace_help">The saved key will be replaced when you save.</string>
+    <string name="oracle_key_show">Show the key you are typing</string>
+    <string name="oracle_key_stored">A key is saved and cannot be shown. It is encrypted on this device. Tap the field to replace it.</string>
+    <string name="oracle_list_help">Tap an oracle to make it the default — that is the one the diary asks. Tap the pencil to change it.</string>
+    <string name="oracle_model">Model</string>
+    <string name="oracle_model_hint">gpt-4o-mini</string>
+    <string name="oracle_needs_key">This oracle needs an API key.</string>
+    <string name="oracle_needs_model">This oracle needs a model.</string>
+    <string name="oracle_new_title">New oracle</string>
+    <string name="oracle_none">No oracle yet. The diary cannot answer until it has one.</string>
+    <string name="oracle_save">Save</string>
+    <string name="settings_display_heading">Display</string>
+    <string name="settings_fullscreen">Fill the screen</string>
+    <string name="settings_fullscreen_help">Hides the status bar so the page runs to all four edges.</string>
+    <string name="settings_reply_style">How the reply is written</string>
+    <string name="settings_reply_style_help">Write it out: the hand crosses each line from left to right, as if writing. Fade it in: the whole reply comes up from the page at once.</string>
+    <string name="settings_shared_heading">Every oracle</string>
+    <string name="settings_style_fade">Fade it in</string>
+    <string name="settings_style_handwrite">Write it out</string>
+    <string name="settings_writing_heading">Writing</string>
 </resources>

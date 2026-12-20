@@ -15,11 +15,9 @@
 //!
 //! The state machine, the timings, and the drawing are otherwise unchanged
 //! from upstream, including the magic numbers that make the writing feel
-//! right (2.8s idle commit, 14-stage ink dissolve, 26 points per frame).
+//! right (2.8s idle commit, 22-stage ink dissolve, 26 points per frame).
 //!
-//! What is deliberately gone: the e-ink waveform modes (a phone/tablet LCD has
-//! no ghosting to flush), the five-finger takeover exit, and the power-button
-//! suspend page. What replaced them is in the Android UI layer.
+//! The Android UI owns the e-ink waveform and hardware pen preview.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -37,6 +35,10 @@ use crate::surface::{Surface, BLACK, FADED, WHITE};
 const FONT_TTF: &[u8] = include_bytes!("../fonts/DancingScript.ttf");
 
 const IDLE_COMMIT: Duration = Duration::from_millis(2800);
+const FADE_STAGES: u32 = 22;
+// E-ink can still show the fade after the last frame has been posted.
+// Keep the original page editable until the panel has caught up.
+const PANEL_SETTLE: Duration = Duration::from_millis(900);
 /// How long the diary waits on a silent oracle before giving up on the turn.
 /// Generous: thinking models can lead with a long silence.
 const ORACLE_PATIENCE: Duration = Duration::from_secs(120);
@@ -70,33 +72,47 @@ pub enum Tool {
 
 enum State {
     Listening { last_pen: Option<Instant> },
-    Drinking { stage: u32, next: Instant, region: BBox, rx: OracleRx },
+    Drinking { stage: u32, next: Instant, region: BBox, saved: Vec<u8>, png: Vec<u8> },
     Thinking { rx: OracleRx, pulse: Instant, blot_on: bool, since: Instant },
     Replying { plan: WritePlan, next: Instant, rx: Option<OracleRx> },
     Lingering { until: Instant, region: BBox },
     FadingReply { stage: u32, next: Instant, region: BBox },
-    /// The guide panel. `panel: None` = dismissed, waiting for pen-up so the
-    /// dismissing touch doesn't leave a mark on the page. `press` times a
-    /// still pen, which is the diary's only way into settings.
-    Help { panel: Option<help::Help>, until: Instant, press: Option<(i32, i32, Instant)> },
+    /// A dismissed guide waits for pen-up so its closing touch leaves no mark.
+    Help { panel: Option<help::Help>, until: Instant },
     /// A remembered page rising through the paper.
     Conjuring { plan: ConjurePlan, next: Instant, saved: Vec<u8> },
     /// The conjured memory rests on the page.
     MemoryShown { saved: Option<Vec<u8>>, until: Instant, region: BBox },
 }
 
-/// A memory being rewritten onto the page: pre-positioned strokes with their
-/// original radii, drawn in faded ink.
+use crate::script::{ink_steps, InkStep};
+
+enum MemoryStroke {
+    Pen(Vec<(i32, i32, i32)>),
+    Script(Vec<InkStep>),
+}
+
+fn draw_step(surf: &mut Surface, step: &InkStep, shade: u16, dirty: &mut BBox) {
+    for &(x, y, alpha) in step {
+        // Composite onto paper at an absolute shade so repeated fade frames
+        // never accumulate darkness along the antialiased edges.
+        let gray = 255 - (255 - shade) * u16::from(alpha) / 255;
+        let color = (gray >> 3) * 0x801 | (gray >> 2) << 5;
+        surf.put_px(x, y, color);
+        dirty.add(x, y, 1);
+    }
+}
+
 struct ConjurePlan {
-    strokes: Vec<Vec<(i32, i32, i32)>>,
+    strokes: Vec<MemoryStroke>,
     stroke_i: usize,
     point_i: usize,
     region: BBox,
 }
 
 struct WritePlan {
-    strokes: Vec<Vec<(i32, i32)>>,
-    stroke_i: usize,
+    fade_step: Option<u16>,
+    steps: Vec<InkStep>,
     point_i: usize,
     region: BBox,
     /// Where the next streamed chunk's first line starts.
@@ -112,25 +128,28 @@ pub struct StepResult {
     /// the whole bitmap is new rather than a small region of it.
     #[allow(dead_code)] // set and returned, but no caller distinguishes it yet
     pub full: bool,
+    pub(crate) region: BBox,
 }
 
-/// Everything that changed in the rendered page during one step. Upstream
-/// pushed each region straight to the panel; here we only need to know
-/// *whether* something changed, because the view blits the whole bitmap, so we
-/// keep a single boolean plus a full-redraw flag.
+/// Accumulate the changed region until the next frame is published.
 #[derive(Default)]
 struct Damage {
     any: bool,
     full: bool,
+    region: BBox,
 }
 
 impl Damage {
-    fn rect(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.any = true;
+        self.region.add(x, y, 0);
+        self.region.add(x + w.max(1) - 1, y + h.max(1) - 1, 0);
     }
     fn all(&mut self) {
         self.any = true;
         self.full = true;
+        self.region.add(0, 0, 0);
+        self.region.add(SCREEN_W as i32 - 1, SCREEN_H as i32 - 1, 0);
     }
 }
 
@@ -138,8 +157,6 @@ impl Damage {
 /// Implemented by the JNI shim; keeping it a trait means the engine itself
 /// stays free of JNI types and remains testable on the host.
 pub trait Host {
-    /// The oracle produced the "open settings" request (guide long-press).
-    fn on_open_settings(&self);
     /// A frame is ready: ask the UI to repaint.
     fn request_repaint(&self);
     /// The engine has something for the log.
@@ -159,6 +176,7 @@ pub struct App {
     user_ink: ink::Ink,
     state: State,
     pen_down: bool,
+    contact_down: bool,
 
     turn_id: u64,
     turn_strokes: memory::Strokes,
@@ -168,15 +186,10 @@ pub struct App {
 
     /// True once the view can display the page; see [`App::start`].
     started: bool,
-    /// Set by [`App::new`]/[`App::start`] so the first `step` reports the
-    /// opening sheet instead of discarding it — `step` resets the damage
-    /// accumulator, and the opening page is drawn outside `step`.
-    opening_frame: bool,
+    last_step_full: bool,
     /// Raw stylus contact, tracked in every state (the guide dismisses on it).
     stylus_on: bool,
     stylus_tapped: bool,
-    /// Most recent pen position, for the guide's hold-to-open-settings test.
-    last_input: (i32, i32),
 
     damage: Damage,
     pending_log: Vec<String>,
@@ -216,16 +229,16 @@ impl App {
             user_ink: ink::Ink::new(),
             state: State::Listening { last_pen: None },
             pen_down: false,
+            contact_down: false,
             turn_id: 0,
             turn_strokes: Vec::new(),
             turn_reply: String::new(),
             turn_transcript: None,
             turn_failed: false,
             started: false,
-            opening_frame: true,
+            last_step_full: false,
             stylus_on: false,
             stylus_tapped: false,
-            last_input: (0, 0),
             damage: Damage::default(),
             pending_log: Vec::new(),
         };
@@ -241,7 +254,6 @@ impl App {
         self.state = State::Help {
             panel: Some(panel),
             until: Instant::now() + Duration::from_secs(45),
-            press: None,
         };
     }
 
@@ -253,19 +265,9 @@ impl App {
     pub fn start(&mut self) {
         self.started = true;
         self.white_page();
-        self.opening_frame = true;
 
-        // With no spirit available there is nothing to write to, so the diary
-        // introduces itself instead of sitting blank. This must key off the
-        // resulting state, not off "was it configured": a *failed* spawn leaves
-        // exactly as little to write to as a missing key, and the guide is also
-        // where settings is explained.
-        //
-        // Drawn here rather than in `new`, because the `white_page` above would
-        // erase anything drawn earlier — which is the bug this replaced.
-        if self.oracle.is_none() {
-            self.open_guide();
-        }
+        // The first page introduces the gestures even with an oracle configured.
+        self.open_guide();
     }
 
     /// A fresh blank page, as if the diary had just been opened.
@@ -284,6 +286,11 @@ impl App {
     /// The page as RGB565 pixels, in row-major order, for the view to blit.
     pub fn pixels(&self) -> &[u16] {
         self.surf.pixels()
+    }
+
+    // Only these pages need an immediate redraw on the first pen lift.
+    pub fn redraw_on_lift(&self) -> bool {
+        matches!(self.state, State::Help { .. } | State::Drinking { .. })
     }
 
     /// A short name for the current state, for the engine's trace.
@@ -328,6 +335,26 @@ impl App {
         }
     }
 
+    /// A drag writes through an overlay. Restore the page synchronously before
+    /// the first buffered sample, even if a dismissal tap is in the same tick.
+    pub fn begin_stroke(&mut self) {
+        match &mut self.state {
+            State::Help { panel, .. } => {
+                if let Some(p) = panel.take() {
+                    let (x, y, w, h) = p.dismiss(&mut self.surf).rect();
+                    self.damage.rect(x, y, w, h);
+                }
+            }
+            State::Conjuring { saved, .. } | State::MemoryShown { saved: Some(saved), .. } => {
+                self.surf.paste_rect(0, 0, self.surf.w, self.surf.h, saved);
+                self.damage.all();
+            }
+            State::MemoryShown { saved: None, .. } => {}
+            _ => return,
+        }
+        self.state = State::Listening { last_pen: None };
+    }
+
     /// Feed one decoded pen sample. Android delivers input on the UI thread,
     /// so these can arrive between `step` calls; each is applied immediately,
     /// exactly as upstream applied each evdev sample.
@@ -335,7 +362,6 @@ impl App {
         let writing = sample.touching && sample.pressure >= PRESSURE_FLOOR;
         self.stylus_on = writing;
         self.stylus_tapped |= writing;
-        self.last_input = (sample.x, sample.y);
 
         if !writing {
             if self.pen_down {
@@ -346,6 +372,23 @@ impl App {
                 }
             }
             return;
+        }
+
+        // The dissolve is a grace period. If the pen returns, recover the
+        // exact pixels (including erasures) before appending the new stroke.
+        // A completed/older turn may also be interrupted by fresh writing.
+        match &self.state {
+            State::Drinking { region, saved, .. } => {
+                let (x, y, w, h) = region.rect();
+                self.surf.paste_rect(x as usize, y as usize, w as usize, h as usize, saved);
+                self.damage.rect(x, y, w, h);
+                self.state = State::Listening { last_pen: None };
+            }
+            State::Thinking { .. }
+            | State::Replying { .. }
+            | State::Lingering { .. }
+            | State::FadingReply { .. } => self.white_page(),
+            _ => {}
         }
 
         match self.state {
@@ -371,16 +414,11 @@ impl App {
                 }
                 *last_pen = Some(Instant::now());
             }
-            // Any pen contact dismisses a lingering reply early.
-            State::Lingering { region, .. } => {
-                self.state = State::FadingReply { stage: 0, next: Instant::now(), region };
-            }
             _ => {}
         }
     }
 
-    /// Begin a pen stroke from outside the engine (the Android toolbar's
-    /// eraser toggle pushes `Tool::Eraser` samples instead).
+    /// Close the current stroke when the pen leaves the page.
     pub fn pen_up(&mut self) {
         if self.pen_down {
             self.pen_down = false;
@@ -390,6 +428,10 @@ impl App {
             }
         }
         self.stylus_on = false;
+    }
+
+    pub fn set_contact_down(&mut self, down: bool) {
+        self.contact_down = down;
     }
 
     /// Content is being written to the page by hand; used by the view to know
@@ -404,7 +446,7 @@ impl App {
     /// so this is only a hint for a caller that wants to distinguish them.
     #[allow(dead_code)]
     pub fn last_step_was_full(&self) -> bool {
-        self.damage.full
+        self.last_step_full
     }
 
     /// Draw a page of text as if Tom had written it (used for status lines
@@ -423,17 +465,11 @@ impl App {
         }
         let now = Instant::now();
 
-        // The previous step's damage is reported once and cleared — except on
-        // the very first step, which must report the opening sheet that
-        // `white_page` drew before the engine started ticking.
-        if self.opening_frame {
-            self.opening_frame = false;
-        } else {
-            self.damage = Damage::default();
-        }
-
-        if self.store.is_none() {
-            // No memory is fine; the diary simply cannot conjure.
+        // Contact precedes the first ink sample while Android distinguishes
+        // handwriting from a long press. Freeze the old reply in that gap.
+        if self.contact_down && matches!(self.state, State::Thinking { .. }
+            | State::Replying { .. } | State::Lingering { .. } | State::FadingReply { .. }) {
+            return StepResult::default();
         }
 
         // Snapshot the state so the borrow checker lets us touch `self.surf`
@@ -441,7 +477,7 @@ impl App {
         let state = std::mem::replace(&mut self.state, State::Listening { last_pen: None });
         self.state = match state {
             State::Listening { last_pen } => match last_pen {
-                Some(t) if !self.pen_down && t.elapsed() >= IDLE_COMMIT && !self.user_ink.is_empty() => {
+                Some(t) if !self.pen_down && !self.contact_down && t.elapsed() >= IDLE_COMMIT && !self.user_ink.is_empty() => {
                     self.finish_turn(host)
                 }
                 _ => State::Listening { last_pen },
@@ -456,22 +492,24 @@ impl App {
                     State::Lingering { until, region }
                 }
             }
-            State::Help { panel, until, press } => self.step_help(panel, until, press, host),
+            State::Help { panel, until } => self.step_help(panel, until),
             st @ State::Conjuring { .. } => self.step_conjuring(st),
             st @ State::MemoryShown { .. } => self.step_memory_shown(st),
             State::FadingReply { stage, next, region } => {
-                const STAGES: u32 = 10;
+                const STAGES: u32 = 18;
                 if now >= next {
                     ink::dissolve_pass(&mut self.surf, region, stage, STAGES);
                     let (x, y, w, h) = region.rect();
                     self.damage.rect(x, y, w, h);
                     if stage + 1 >= STAGES {
+                        // Reconcile the display, preserving any intentionally
+                        // retained writing (e.g. when no oracle is configured).
                         self.damage.all();
                         State::Listening { last_pen: None }
                     } else {
                         State::FadingReply {
                             stage: stage + 1,
-                            next: now + Duration::from_millis(80),
+                            next: now + Duration::from_millis(40),
                             region,
                         }
                     }
@@ -482,7 +520,10 @@ impl App {
         };
 
         self.stylus_tapped = false;
-        StepResult { dirty: self.damage.any, full: self.damage.full }
+        // Include changes from pen samples received between animation ticks.
+        let damage = std::mem::take(&mut self.damage);
+        self.last_step_full = damage.full;
+        StepResult { dirty: damage.any, full: damage.full, region: damage.region }
     }
 
     /// The writer paused: decide between the guide, an excuse, and a real turn.
@@ -491,6 +532,11 @@ impl App {
             // Everything was erased before the pause: nothing to commit (and
             // no phantom "?" from erased strokes).
             self.user_ink.clear();
+            return State::Listening { last_pen: None };
+        }
+
+        if !self.user_ink.enough_to_submit() {
+            // Keep small marks. The next pen stroke re-arms the idle timer.
             return State::Listening { last_pen: None };
         }
 
@@ -508,7 +554,6 @@ impl App {
             return State::Help {
                 panel: Some(panel),
                 until: Instant::now() + Duration::from_secs(45),
-                press: None,
             };
         }
 
@@ -520,10 +565,26 @@ impl App {
             return State::Replying { plan, next: Instant::now(), rx: None };
         }
 
-        let png_path = page_png_path();
-        if let Err(e) = self.user_ink.to_png(&self.surf, &png_path) {
-            host.log(&format!("riddle: rasterize failed: {e}"));
-        }
+        self.begin_dissolve(host)
+    }
+
+    fn begin_dissolve(&self, host: &dyn Host) -> State {
+        // Capture once, before the display starts fading. New writing drops
+        // this snapshot and restores the editable pixels from saved.
+        let png = match self.user_ink.to_png(&self.surf) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                host.log(&format!("riddle: rasterize failed: {e}"));
+                return State::Listening { last_pen: None };
+            }
+        };
+        let region = self.user_ink.bbox;
+        let (x, y, w, h) = region.rect();
+        let saved = self.surf.copy_rect(x as usize, y as usize, w as usize, h as usize);
+        State::Drinking { stage: 0, next: Instant::now(), region, saved, png }
+    }
+
+    fn submit_turn(&mut self, png: &[u8]) -> State {
         self.turn_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -533,42 +594,40 @@ impl App {
         self.turn_transcript = None;
         self.turn_failed = false;
 
-        // Ask now, so the model streams while the diary drinks the ink and
-        // most of the reply latency hides inside the animation.
         let (tx, rx) = mpsc::channel();
         if let Some(ref o) = self.oracle {
-            o.ask(&png_path, &build_ctx(&self.store), tx);
+            o.ask(png, &build_ctx(&self.store), tx);
         }
-        // The request thread reads the page before ask() returns; the writer's
-        // words don't need to sit on disk afterwards.
-        if config::var("RIDDLE_KEEP_PAGE").is_none() {
-            let _ = std::fs::remove_file(&png_path);
+        if config::var("RIDDLE_KEEP_PAGE").is_some() {
+            let _ = std::fs::write(page_png_path(), png);
         }
-        let region = self.user_ink.bbox;
-        State::Drinking { stage: 0, next: Instant::now(), region, rx }
+        self.user_ink.clear();
+        State::Thinking { rx, pulse: Instant::now(), blot_on: false, since: Instant::now() }
     }
 
     fn step_drinking(&mut self, state: State) -> State {
-        let State::Drinking { stage, next, region, rx } = state else { unreachable!() };
-        const STAGES: u32 = 14;
-        if Instant::now() >= next {
-            ink::dissolve_pass(&mut self.surf, region, stage, STAGES);
-            let (x, y, w, h) = region.rect();
-            self.damage.rect(x, y, w, h);
-            if stage + 1 >= STAGES {
-                self.user_ink.clear();
-                State::Thinking { rx, pulse: Instant::now(), blot_on: false, since: Instant::now() }
-            } else {
-                State::Drinking {
-                    stage: stage + 1,
-                    next: Instant::now() + Duration::from_millis(70),
-                    region,
-                    rx,
-                }
-            }
-        } else {
-            State::Drinking { stage, next, region, rx }
+        if self.contact_down { return state; }
+        let State::Drinking { stage, next, region, saved, png } = state else { unreachable!() };
+        if Instant::now() < next {
+            return State::Drinking { stage, next, region, saved, png };
         }
+        let (x, y, w, h) = region.rect();
+        self.damage.rect(x, y, w, h);
+        if stage == FADE_STAGES {
+            return self.submit_turn(&png);
+        }
+        if stage + 1 == FADE_STAGES {
+            // The pen preview can extend beyond the captured stroke bounds.
+            // Publish a complete blank frame while keeping the saved ink for
+            // submission or a pen contact during PANEL_SETTLE.
+            self.surf.fill_rect(0, 0, self.surf.w, self.surf.h, WHITE);
+            self.damage.all();
+        } else {
+            ink::dissolve_pass(&mut self.surf, region, stage, FADE_STAGES);
+        }
+        let stage = stage + 1;
+        let delay = if stage == FADE_STAGES { PANEL_SETTLE } else { Duration::from_millis(40) };
+        State::Drinking { stage, next: Instant::now() + delay, region, saved, png }
     }
 
     fn step_thinking(&mut self, state: State, now: Instant) -> State {
@@ -682,39 +741,36 @@ impl App {
             }
         }
 
+        // Fade all lines together once the final streaming chunk has arrived.
+        if plan.fade_step.is_some() && rx.is_some() {
+            return State::Replying { plan, next, rx };
+        }
         if Instant::now() >= next {
             let mut dirty = BBox::empty();
             // Points per frame; the writing hand's speed. Upstream used 26.
-            let mut budget = 26;
-            {
-                let surf = &mut self.surf;
-                while budget > 0 && plan.stroke_i < plan.strokes.len() {
-                    let stroke = &plan.strokes[plan.stroke_i];
-                    if plan.point_i >= stroke.len() {
-                        plan.stroke_i += 1;
-                        plan.point_i = 0;
-                        continue;
-                    }
-                    let (x, y) = stroke[plan.point_i];
-                    if plan.point_i > 0 {
-                        let (px, py) = stroke[plan.point_i - 1];
-                        surf.brush_line(px, py, x, y, 2, BLACK);
-                    } else {
-                        surf.stamp(x, y, 2, BLACK);
-                    }
-                    dirty.add(x, y, 4);
-                    plan.point_i += 1;
-                    budget -= 1;
-                }
+            let shade = plan.fade_step.map_or(0, |step| (14 - step) * 15);
+            let end = if plan.fade_step.is_some() {
+                plan.steps.len()
+            } else {
+                (plan.point_i + 26).min(plan.steps.len())
+            };
+            for step in &plan.steps[plan.point_i..end] {
+                draw_step(&mut self.surf, step, shade, &mut dirty);
             }
+            plan.point_i = end;
             if !dirty.is_empty() {
                 let (x, y, w, h) = dirty.rect();
                 self.damage.rect(x, y, w, h);
             }
-            if plan.stroke_i >= plan.strokes.len() && rx.is_none() {
+            if let Some(step @ 0..=13) = plan.fade_step {
+                plan.fade_step = Some(step + 1);
+                plan.point_i = 0;
+                return State::Replying { plan, next: Instant::now() + Duration::from_millis(45), rx };
+            }
+            if plan.point_i >= plan.steps.len() && rx.is_none() {
                 // The turn is complete: the diary remembers it.
                 self.remember_turn();
-                let chars: usize = plan.strokes.iter().map(|s| s.len()).sum();
+                let chars: usize = plan.steps.len();
                 let linger = Duration::from_millis(4000 + (chars as u64) * 2);
                 let region = plan.region;
                 State::Lingering {
@@ -750,50 +806,20 @@ impl App {
         &mut self,
         panel: Option<help::Help>,
         until: Instant,
-        press: Option<(i32, i32, Instant)>,
-        host: &dyn Host,
     ) -> State {
-        /// A pen held this long without moving opens settings. Long enough not
-        /// to fire while reading the guide, short enough to feel deliberate.
-        const HOLD_FOR_SETTINGS: Duration = Duration::from_millis(1500);
-        /// How far the pen may drift and still count as "still".
-        const HOLD_SLOP: i32 = 40;
-
-        // Track the still pen while the panel is up: the guide is drawn over
-        // the page, so its touches are dismissed rather than inked.
-        let press = if self.stylus_on {
-            match press {
-                Some((px, py, since)) if (px - self.last_input.0).abs() <= HOLD_SLOP
-                    && (py - self.last_input.1).abs() <= HOLD_SLOP =>
-                {
-                    if since.elapsed() >= HOLD_FOR_SETTINGS {
-                        host.on_open_settings();
-                        // Consume it, so holding on does not reopen settings
-                        // every tick.
-                        Some((self.last_input.0, self.last_input.1, Instant::now()))
-                    } else {
-                        Some((px, py, since))
-                    }
-                }
-                _ => Some((self.last_input.0, self.last_input.1, Instant::now())),
-            }
-        } else {
-            None
-        };
-
         match panel {
             Some(p) => {
                 if self.stylus_tapped || Instant::now() >= until {
                     let region = p.dismiss(&mut self.surf);
                     let (x, y, w, h) = region.rect();
                     self.damage.rect(x, y, w, h);
-                    State::Help { panel: None, until, press: None }
+                    State::Help { panel: None, until }
                 } else {
-                    State::Help { panel: Some(p), until, press }
+                    State::Help { panel: Some(p), until }
                 }
             }
             // Dismissed: swallow the closing touch, listen again on pen-up.
-            None if self.stylus_on => State::Help { panel: None, until, press },
+            None if self.stylus_on => State::Help { panel: None, until },
             None => State::Listening { last_pen: None },
         }
     }
@@ -817,7 +843,22 @@ impl App {
             {
                 let surf = &mut self.surf;
                 while budget > 0 && plan.stroke_i < plan.strokes.len() {
-                    let stroke = &plan.strokes[plan.stroke_i];
+                    let stroke = match &plan.strokes[plan.stroke_i] {
+                        MemoryStroke::Script(steps) => {
+                            let end = (plan.point_i + budget).min(steps.len());
+                            for step in &steps[plan.point_i..end] {
+                                draw_step(surf, step, 0, &mut dirty);
+                            }
+                            budget -= end - plan.point_i;
+                            plan.point_i = end;
+                            if end == steps.len() {
+                                plan.stroke_i += 1;
+                                plan.point_i = 0;
+                            }
+                            continue;
+                        }
+                        MemoryStroke::Pen(stroke) => stroke,
+                    };
                     if plan.point_i >= stroke.len() {
                         plan.stroke_i += 1;
                         plan.point_i = 0;
@@ -826,9 +867,10 @@ impl App {
                     let (x, y, r) = stroke[plan.point_i];
                     if plan.point_i > 0 {
                         let (px, py, pr) = stroke[plan.point_i - 1];
-                        surf.brush_line(px, py, x, y, r.min(pr + 1), FADED);
+                        surf.brush_line(px, py, x, y, r.min(pr + 1), BLACK);
+                        dirty.add(px, py, pr + 2);
                     } else {
-                        surf.stamp(x, y, r, FADED);
+                        surf.stamp(x, y, r, BLACK);
                     }
                     dirty.add(x, y, r + 2);
                     plan.point_i += 1;
@@ -883,7 +925,7 @@ impl App {
     /// Summon a remembered page: snapshot today's page, clear the paper, and
     /// plan the memory's rewriting — the date in a small hand, the writer's own
     /// strokes exactly as they were penned, Tom's old reply beneath — all in
-    /// faded ink.
+    /// black ink.
     fn conjure(&mut self, id: u64) -> Option<State> {
         // Clone out of the store first: the drawing below needs `&mut self.surf`,
         // so the store borrow must end here.
@@ -899,24 +941,20 @@ impl App {
         surf.fill_rect(0, 0, surf.w, surf.h, WHITE);
         self.damage.all();
 
-        let mut all: Vec<Vec<(i32, i32, i32)>> = Vec::new();
+        let mut all: Vec<MemoryStroke> = Vec::new();
         let mut region = BBox::empty();
 
         // The date, small and centered near the top, like a diary heading.
         let date = memory::spoken_date(entry.id);
-        let mut raster = crate::script::rasterize_line(&self.font, &date, 54.0);
-        crate::script::thin(&mut raster);
+        let raster = crate::script::rasterize_line(&self.font, &date, 54.0);
         let x0 = (SCREEN_W as i32 - raster.width as i32) / 2;
+        let date_steps = ink_steps(raster, x0, 64);
         let mut ink_bottom = 64;
-        for stroke in crate::script::trace(&raster) {
-            let mapped: Vec<(i32, i32, i32)> =
-                stroke.iter().map(|&(sx, sy)| (x0 + sx, 64 + sy, 1)).collect();
-            for &(x, y, r) in &mapped {
-                region.add(x, y, r + 2);
-                ink_bottom = ink_bottom.max(y);
-            }
-            all.push(mapped);
+        for &(x, y, _) in date_steps.iter().flatten() {
+            region.add(x, y, 2);
+            ink_bottom = ink_bottom.max(y);
         }
+        all.push(MemoryStroke::Script(date_steps));
 
         // The writer's own hand, exactly as it was penned.
         for stroke in &strokes {
@@ -924,20 +962,17 @@ impl App {
                 region.add(x, y, r + 2);
                 ink_bottom = ink_bottom.max(y);
             }
-            all.push(stroke.clone());
+            all.push(MemoryStroke::Pen(stroke.clone()));
         }
 
         // Tom's old reply, below.
         if !entry.reply.is_empty() {
             let y = (ink_bottom + 130).min(SCREEN_H as i32 - 400);
             let reply = plan_reply(&self.font, &entry.reply, Some(y));
-            for stroke in reply.strokes {
-                let mapped: Vec<(i32, i32, i32)> = stroke.iter().map(|&(x, y)| (x, y, 2)).collect();
-                for &(x, y, r) in &mapped {
-                    region.add(x, y, r + 2);
-                }
-                all.push(mapped);
+            for &(x, y, _) in reply.steps.iter().flatten() {
+                region.add(x, y, 2);
             }
+            all.push(MemoryStroke::Script(reply.steps));
         }
 
         Some(State::Conjuring {
@@ -1025,7 +1060,7 @@ fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>) -> WritePlan {
     let line_h = (REPLY_PX * 1.25) as i32;
     let total_h = line_h * lines.len() as i32;
     let mut y = y_start.unwrap_or(((SCREEN_H as i32 - total_h) / 3).max(60));
-    let mut strokes = Vec::new();
+    let mut steps = Vec::new();
     let mut region = BBox::empty();
     let mut seed = 0x1234u32;
     // The hand's tiny per-line wobble, so the writing is not machine-straight.
@@ -1035,34 +1070,28 @@ fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>) -> WritePlan {
     };
 
     for line_text in &lines {
-        let mut raster = crate::script::rasterize_line(font, line_text, REPLY_PX);
-        crate::script::thin(&mut raster);
-        let line_strokes = crate::script::trace(&raster);
+        let raster = crate::script::rasterize_line(font, line_text, REPLY_PX);
         let x0 = (SCREEN_W as i32 - raster.width as i32) / 2;
-        let wobble = jitter();
-        for s in line_strokes {
-            let mapped: Vec<(i32, i32)> =
-                s.iter().map(|&(sx, sy)| (x0 + sx, y + sy + wobble)).collect();
-            for &(x, yy) in &mapped {
-                region.add(x, yy, 5);
-            }
-            strokes.push(mapped);
+        let line_steps = ink_steps(raster, x0, y + jitter());
+        for &(x, y, _) in line_steps.iter().flatten() {
+            region.add(x, y, 2);
         }
+        steps.extend(line_steps);
         y += line_h;
     }
 
-    WritePlan { strokes, stroke_i: 0, point_i: 0, region, next_y: y }
+    WritePlan { fade_step: (crate::config::var("RIDDLE_REPLY_STYLE").as_deref() == Some("fade")).then_some(0), steps, point_i: 0, region, next_y: y }
 }
 
 /// Splice a streamed continuation chunk into a running write animation.
 fn append_reply(font: &FontRef, plan: &mut WritePlan, more: &str) {
     let cont = plan_reply(font, more, Some(plan.next_y));
-    if cont.strokes.is_empty() {
+    if cont.steps.is_empty() {
         return;
     }
     plan.region.add(cont.region.x0, cont.region.y0, 0);
     plan.region.add(cont.region.x1, cont.region.y1, 0);
-    plan.strokes.extend(cont.strokes);
+    plan.steps.extend(cont.steps);
     plan.next_y = cont.next_y;
 }
 
@@ -1074,7 +1103,6 @@ mod tests {
     struct NullHost;
 
     impl Host for NullHost {
-        fn on_open_settings(&self) {}
         fn request_repaint(&self) {}
         fn log(&self, _msg: &str) {}
     }
@@ -1106,9 +1134,7 @@ mod tests {
         );
     }
 
-    /// The first `step` reports the opening page. `step` clears the damage
-    /// accumulator each call, so without the `opening_frame` carry-over the
-    /// view is never told to repaint and the diary stays white forever.
+    /// The first `step` reports the opening page, drawn before that tick.
     #[test]
     fn first_step_reports_the_opening_page() {
         let host = NullHost;
@@ -1119,9 +1145,229 @@ mod tests {
         assert!(first.dirty, "the opening page was never reported to the view");
     }
 
+    #[test]
+    fn first_word_survives_guide_and_memory_dismissal() {
+        let host = NullHost;
+        let mut app = App::new(&host).unwrap();
+        let point = PenSample { x: 320, y: 480, pressure: 1200, tool: Tool::Pen, touching: true };
+        for mode in 0..4 {
+            app.start();
+            app.step(&host);
+            if mode == 1 || mode == 2 {
+                // A quick tap may still be waiting for the next animation tick.
+                app.push_input(point);
+                app.pen_up();
+                if mode == 2 { app.step(&host); }
+                assert!(app.user_ink.is_empty());
+            } else if mode == 3 {
+                app.white_page();
+                let saved = app.surf.copy_rect(0, 0, SCREEN_W, SCREEN_H);
+                app.surf.stamp(110, 110, 5, BLACK);
+                app.state = State::MemoryShown {
+                    saved: Some(saved), until: Instant::now(), region: BBox::empty(),
+                };
+            }
+            app.begin_stroke();
+            app.push_input(point);
+            app.push_input(PenSample { x: 360, ..point });
+            app.pen_up();
+            app.step(&host);
+            assert_eq!(app.state_name(), "listening");
+            assert_eq!(app.user_ink.stroke_list().len(), 1);
+            assert_eq!(app.surf.luma(320, 480), 0);
+            assert_eq!(app.surf.luma(360, 480), 0);
+            assert_eq!(app.surf.luma(110, 110), 255);
+        }
+    }
+
+    #[test]
+    fn final_fade_replaces_stale_pixels_outside_the_last_stroke() {
+        let host = NullHost;
+        let mut app = App::new(&host).unwrap();
+        app.started = true;
+        app.white_page();
+        app.step(&host);
+        let mut region = BBox::empty();
+        region.add(900, 800, 10);
+        app.surf.stamp(900, 800, 4, BLACK);
+        let saved = app.surf.copy_rect(890, 790, 21, 21);
+        app.state = State::Drinking {
+            stage: FADE_STAGES - 1, next: Instant::now(), region, saved, png: Vec::new(),
+        };
+        // The hardware preview may contain marks the engine never received.
+        let mut display = vec![WHITE; SCREEN_W * SCREEN_H];
+        display[800 * SCREEN_W + 900] = BLACK;
+        display[790 * SCREEN_W + 310] = BLACK;
+        display[1200 * SCREEN_W + 1150] = BLACK;
+        let frame = app.step(&host);
+        let (x, y, w, h) = frame.region.rect();
+        for row in y..y + h {
+            let start = row as usize * SCREEN_W + x as usize;
+            let end = start + w as usize;
+            display[start..end].copy_from_slice(&app.pixels()[start..end]);
+        }
+        assert!(display.iter().all(|&pixel| pixel == WHITE));
+    }
+
+    #[test]
+    fn writing_during_dissolve_restores_and_extends_the_same_page() {
+        let host = NullHost;
+        let mut app = App::new(&host).unwrap();
+        app.started = true;
+        let first = PenSample { x: 350, y: 450, pressure: 1200, tool: Tool::Pen, touching: true };
+        app.push_input(first);
+        app.pen_up();
+        let original = app.pixels().to_vec();
+        let expected = app.user_ink.to_png(&app.surf).unwrap();
+        app.state = app.begin_dissolve(&host);
+        if let State::Drinking { ref mut stage, .. } = app.state { *stage = 5; }
+        app.step(&host);
+        assert_ne!(app.pixels(), original.as_slice());
+
+        // A contact whose gesture has yet to be resolved must stop the fade
+        // even before the view forwards its first ink sample.
+        app.set_contact_down(true);
+        if let State::Drinking { ref mut next, .. } = app.state { *next = Instant::now(); }
+        let fading = app.pixels().to_vec();
+        app.step(&host);
+        assert_eq!(app.pixels(), fading.as_slice());
+
+        // Even after the last white frame, delayed pen events must still
+        // extend this turn while the physical panel catches up.
+        app.set_contact_down(false);
+        if let State::Drinking { ref mut stage, .. } = app.state { *stage = FADE_STAGES - 1; }
+        app.step(&host);
+        assert_eq!(app.surf.luma(first.x, first.y), 255);
+        assert_eq!(app.state_name(), "drinking");
+        if let State::Drinking { ref png, .. } = app.state { assert_eq!(png, &expected); }
+        app.set_contact_down(true);
+        let last = PenSample { x: 1100, y: 1300, ..first };
+        app.push_input(last);
+        app.pen_up();
+        app.set_contact_down(false);
+        assert_eq!(app.state_name(), "listening");
+        assert_eq!(app.user_ink.stroke_list().len(), 2);
+        assert_eq!(app.surf.luma(first.x, first.y), 0);
+        assert_eq!(app.surf.luma(last.x, last.y), 0);
+        assert!(app.step(&host).dirty);
+        assert!(!app.step(&host).dirty);
+    }
+
+    #[test]
+    fn model_png_keeps_every_stroke_across_two_words_and_a_full_fade() {
+        let host = NullHost;
+        let mut app = App::new(&host).unwrap();
+        app.started = true;
+        app.white_page();
+        let xs = [200, 226, 252, 278, 500, 526, 552];
+        for x in xs {
+            for y in [400, 410, 425] {
+                app.push_input(PenSample { x, y, pressure: 1200, tool: Tool::Pen, touching: true });
+            }
+            app.pen_up();
+        }
+        app.state = app.begin_dissolve(&host);
+        for _ in 0..FADE_STAGES {
+            if let State::Drinking { ref mut next, .. } = app.state { *next = Instant::now(); }
+            app.step(&host);
+        }
+        assert_eq!(inked(&app), 0);
+        let State::Drinking { png, .. } = app.state else { panic!("missing snapshot") };
+        let mut reader = png::Decoder::new(png.as_slice()).read_info().unwrap();
+        let mut data = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut data).unwrap();
+        let row = &data[info.width as usize * (info.height as usize / 2)..][..info.width as usize];
+        assert_eq!(row.windows(2).filter(|p| p[0] >= 128 && p[1] < 128).count(), xs.len());
+    }
+
+    #[test]
+    fn fade_waits_for_stream_then_darkens_the_whole_reply() {
+        let mut app = App::new(&NullHost).unwrap();
+        app.white_page();
+        let mut plan = plan_reply(&app.font, "Hello", None);
+        plan.fade_step = Some(0);
+        let (tx, rx) = mpsc::channel();
+        let state = app.step_replying(State::Replying { plan, next: Instant::now(), rx: Some(rx) });
+        assert!(app.surf.pixels().iter().all(|&p| p == WHITE));
+        drop(tx);
+        let mut state = app.step_replying(state);
+        let gray = app.surf.pixels().iter().filter(|&&p| p != WHITE && p != BLACK).count();
+        assert!(gray > 0);
+        for _ in 0..14 {
+            if let State::Replying { ref mut next, .. } = state { *next = Instant::now(); }
+            state = app.step_replying(state);
+        }
+        assert!(matches!(state, State::Lingering { .. }));
+        assert!(app.surf.pixels().contains(&BLACK));
+        let mut expected = Surface::new_owned(SCREEN_W, SCREEN_H);
+        expected.fill_rect(0, 0, SCREEN_W, SCREEN_H, WHITE);
+        for step in plan_reply(&app.font, "Hello", None).steps {
+            draw_step(&mut expected, &step, 0, &mut BBox::empty());
+        }
+        assert_eq!(app.surf.pixels(), expected.pixels());
+    }
+
+    #[test]
+    fn the_first_stroke_during_an_older_reply_is_kept() {
+        let host = NullHost;
+        let mut app = App::new(&host).unwrap();
+        app.started = true;
+        let mut region = BBox::empty();
+        region.add(400, 500, 10);
+        let first = PenSample { x: 400, y: 500, pressure: 1200, tool: Tool::Pen, touching: true };
+        for state in [
+            State::Replying { plan: plan_reply(&app.font, "Hello", None), next: Instant::now(), rx: None },
+            State::Lingering { until: Instant::now(), region },
+            State::FadingReply { stage: 3, next: Instant::now(), region },
+        ] {
+            app.white_page();
+            app.surf.stamp(390, 490, 2, BLACK);
+            app.state = state;
+            let before = app.state_name();
+            app.set_contact_down(true);
+            assert!(!app.redraw_on_lift());
+            assert!(!app.step(&host).dirty);
+            assert_eq!(app.state_name(), before);
+            app.push_input(first);
+            app.set_contact_down(false);
+            app.pen_up();
+            assert_eq!(app.state_name(), "listening");
+            assert_eq!(app.user_ink.stroke_list().len(), 1);
+            assert_eq!(app.surf.luma(first.x, first.y), 0);
+            assert_eq!(app.surf.luma(390, 490), 255);
+            assert!(app.step(&host).dirty);
+        }
+    }
+
     /// A pen stroke is inked, then committed 2.8s after the pen stops — and
     /// with no oracle it is *kept* (the excuse is written below it) rather than
     /// drunk, so the writer does not lose words nothing was going to answer.
+    #[test]
+    fn taps_wait_for_enough_handwriting_across_idle_pauses() {
+        let host = NullHost;
+        let mut app = App::new(&host).unwrap();
+        app.started = true;
+        app.white_page();
+        for (i, (x, span)) in [(100, 0), (500, 0), (600, 10), (700, 14)].into_iter().enumerate() {
+            for dy in 0..=span {
+                app.push_input(PenSample {
+                    x, y: 900 + dy, pressure: 1200, tool: Tool::Pen, touching: true,
+                });
+            }
+            app.pen_up();
+            app.step(&host);
+            assert!(matches!(app.state, State::Listening { last_pen: Some(_) }));
+            app.state = State::Listening { last_pen: Some(Instant::now() - IDLE_COMMIT) };
+            app.step(&host);
+            if i < 3 {
+                assert!(matches!(app.state, State::Listening { last_pen: None }));
+                assert_eq!(app.user_ink.stroke_list().len(), i + 1);
+                assert!(app.surf.luma(100, 900) < 200);
+            }
+        }
+        assert!(matches!(app.state_name(), "drinking" | "thinking" | "replying"));
+    }
+
     #[test]
     fn ink_commits_after_the_idle_pause_and_survives_without_an_oracle() {
         // The host environment decides whether an oracle is available (the

@@ -86,7 +86,7 @@ impl StreamParser {
         let mut out = Vec::new();
 
         if self.sentinel.is_none() {
-            self.sentinel = full.find(SENTINEL);
+            self.sentinel = full.find(|c| c == SENTINEL || c == '\u{206a}');
         }
         // The reply body is everything before the ⁂ transcription postscript.
         let effective = self.sentinel.unwrap_or(full.len());
@@ -155,7 +155,7 @@ impl StreamParser {
                 self.delivered = effective;
             }
             if let Some(p) = self.sentinel {
-                let t = full[p + SENTINEL.len_utf8()..].trim();
+                let t = full[p + full[p..].chars().next().unwrap().len_utf8()..].trim();
                 if !t.is_empty() {
                     out.push(Ok(Event::Transcript(t.to_string())));
                 }
@@ -187,9 +187,9 @@ impl Oracle {
 
     /// Send a handwriting turn; reply events stream on `tx`, which is dropped
     /// when the reply is complete.
-    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: Sender<Result<Event, String>>) {
+    pub fn ask(&self, png: &[u8], ctx: &TurnContext, tx: Sender<Result<Event, String>>) {
         match self {
-            Oracle::Http(o) => o.ask(png_path, ctx, tx),
+            Oracle::Http(o) => o.ask(png, ctx, tx),
         }
     }
 }
@@ -219,28 +219,35 @@ pub struct HttpOracle {
 
 impl HttpOracle {
     pub fn new(remember: bool) -> std::io::Result<Self> {
+        Self::configured(remember, config::var)
+    }
+
+    pub fn configured(remember: bool, get: impl Fn(&str) -> Option<String>) -> std::io::Result<Self> {
         // The settings screen supplies these (see config.rs). An empty key is
         // reported as unset so the diary writes its "no oracle" line rather
         // than posting an unauthenticated request.
-        let key = config::var("RIDDLE_OPENAI_KEY").ok_or_else(|| {
+        let key = get("RIDDLE_OPENAI_KEY").ok_or_else(|| {
             std::io::Error::other("no API key configured")
         })?;
-        let base = config::var_or("RIDDLE_OPENAI_BASE", "https://api.openai.com/v1");
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(std::io::Error::other("Invalid API key characters. Paste the key again in Settings."));
+        }
+        let base = get("RIDDLE_OPENAI_BASE").unwrap_or_else(|| "https://api.openai.com/v1".into());
         let base = base.trim_end_matches('/').to_string();
         let base = require_https(&base)?;
         // A vision-capable default; overridable in settings.
-        let model = config::var_or("RIDDLE_OPENAI_MODEL", "gpt-4o-mini");
+        let model = get("RIDDLE_OPENAI_MODEL").unwrap_or_else(|| "gpt-4o-mini".into());
         // Thinking models (Gemini 3.x, o-series…) count hidden reasoning
         // tokens against max_tokens: a tight cap starves the visible reply to
         // one sentence (finish_reason=length). The persona already keeps
         // replies short, so the cap is only a runaway guard — leave headroom.
-        let max_tokens = config::var("RIDDLE_OPENAI_MAX_TOKENS")
+        let max_tokens = get("RIDDLE_OPENAI_MAX_TOKENS")
             .and_then(|v| v.parse().ok())
             .unwrap_or(2000);
         // Sent as "reasoning_effort" only when set: reasoning models accept it
         // ("low" ≈ faster first ink), but some providers reject the field on
         // non-reasoning models, so it must stay out of the default request.
-        let reasoning = config::var("RIDDLE_OPENAI_REASONING");
+        let reasoning = get("RIDDLE_OPENAI_REASONING");
         eprintln!(
             "riddle: http oracle base={base} model={model} max_tokens={max_tokens} reasoning={}",
             reasoning.as_deref().unwrap_or("-")
@@ -254,14 +261,8 @@ impl HttpOracle {
     // discarding the error into a small boxed type would lose exactly the
     // information the retry depends on. Upstream carried the same shape.
     #[allow(clippy::result_large_err)]
-    pub fn ask(&self, png_path: &str, ctx: &TurnContext, tx: Sender<Result<Event, String>>) {
-        let img = match std::fs::read(png_path) {
-            Ok(b) => base64(&b),
-            Err(e) => {
-                let _ = tx.send(Err(format!("read image: {e}")));
-                return;
-            }
-        };
+    pub fn ask(&self, png: &[u8], ctx: &TurnContext, tx: Sender<Result<Event, String>>) {
+        let img = base64(png);
         let (base, key, model) = (self.base.clone(), self.key.clone(), self.model.clone());
         let max_tokens = self.max_tokens;
         let reasoning_field = self
@@ -338,7 +339,7 @@ impl HttpOracle {
                         eprintln!("riddle: endpoint wants max_completion_tokens; retrying");
                         request("max_completion_tokens")
                     } else {
-                        let _ = tx.send(Err(format!("http 400: {}", detail.trim())));
+                        let _ = tx.send(Err("http 400: check the model and request settings".into()));
                         return;
                     }
                 }
@@ -347,17 +348,8 @@ impl HttpOracle {
 
             let reader = match resp {
                 Ok(r) => r.into_reader(),
-                Err(ureq::Error::Status(code, r)) => {
-                    // Bounded on purpose: this string reaches the page and the
-                    // log, and it is a remote server's text. A proxy that
-                    // echoes request headers back would otherwise put the API
-                    // key on the page and in logcat.
-                    let detail = response_excerpt(r);
-                    let _ = tx.send(Err(format!("http {code}: {detail}")));
-                    return;
-                }
                 Err(e) => {
-                    let _ = tx.send(Err(format!("request failed: {e}")));
+                    let _ = tx.send(Err(request_error(e)));
                     return;
                 }
             };
@@ -424,14 +416,18 @@ fn require_https(base: &str) -> std::io::Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// At most `MAX` bytes of an error response, for a message the writer sees.
-///
-/// The body is the endpoint's own text, so it is untrusted input that ends up
-/// on the page and in the log. Truncation keeps a huge HTML error page from
-/// filling the diary, and bounds how much of a misbehaving server's output is
-/// ever surfaced. (It also cannot contain the API key under any sane endpoint,
-/// but bounding it means a hostile one cannot choose to put it there at
-/// length.)
+// Never format a raw transport error: BadHeader includes the full bearer token.
+// Provider bodies may echo credentials too. Only inspect them for retry hints.
+fn request_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(code, _) => format!("http {code}"),
+        ureq::Error::Transport(t) => match t.kind() {
+            ureq::ErrorKind::BadHeader => "Invalid request header. Check the API key in Settings.".into(),
+            kind => format!("request failed: {kind:?}"),
+        },
+    }
+}
+
 const RESPONSE_EXCERPT_MAX: usize = 500;
 
 fn response_excerpt(resp: ureq::Response) -> String {
@@ -638,6 +634,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_authorization_is_never_printed() {
+        let bad = "sk-synthetic\u{200b}private";
+        let err = HttpOracle::configured(false, |k| (k == "RIDDLE_OPENAI_KEY").then(|| bad.into()))
+            .err().unwrap();
+        assert!(!err.to_string().contains("synthetic"));
+        let err = ureq::post("https://example.invalid").set("Authorization", &format!("Bearer {bad}"))
+            .call().unwrap_err();
+        let message = request_error(err);
+        assert!(message.contains("header"));
+        assert!(!message.contains("synthetic"));
+    }
+
+    #[test]
     fn sse_delta_extraction() {
         let line = r#"{"choices":[{"delta":{"content":"Hello"},"index":0}]}"#;
         assert_eq!(sse_delta_content(line).as_deref(), Some("Hello"));
@@ -710,6 +719,19 @@ mod tests {
 
     fn drain(events: Vec<Result<Event, String>>) -> Vec<Event> {
         events.into_iter().map(|e| e.unwrap()).collect()
+    }
+
+    #[test]
+    fn parser_hides_model_alternate_separator_and_transcription() {
+        let mut p = StreamParser::new(vec![]);
+        let mut events = Vec::new();
+        for text in ["A reply.", "A reply.\n", "A reply.\n\u{206a}",
+                     "A reply.\n\u{206a}Testing the pen input. Why?"] {
+            events.extend(p.advance(text, false));
+        }
+        events.extend(p.advance("A reply.\n\u{206a}Testing the pen input. Why?", true));
+        assert_eq!(events, vec![Ok(Event::Ink("A reply.".into())),
+                                Ok(Event::Transcript("Testing the pen input. Why?".into()))]);
     }
 
     #[test]

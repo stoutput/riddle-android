@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" style="@style/Oracle_Row">
+    <ImageView
+        android:id="@+id/oracle_check"
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:src="@drawable/ic_check_circle"
+        android:tint="@color/check_ink"
+        android:contentDescription="@string/oracle_is_default"/>
+    <LinearLayout
+        android:orientation="vertical"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginLeft="16dp"
+        android:layout_weight="1">
+        <TextView
+            android:ellipsize="end"
+            android:id="@+id/oracle_model"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:maxLines="1"
+            style="@style/Oracle_Title"/>
+        <TextView
+            android:ellipsize="middle"
+            android:id="@+id/oracle_host"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:maxLines="1"
+            style="@style/Oracle_Subtitle"/>
+    </LinearLayout>
+    <ImageButton
+        android:id="@+id/oracle_edit"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:src="@drawable/ic_edit"
+        android:contentDescription="@string/oracle_edit"
+        style="@style/Riddle_IconButton"/>
+</LinearLayout>

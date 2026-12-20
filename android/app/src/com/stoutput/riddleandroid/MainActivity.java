@@ -6,160 +6,126 @@ import android.graphics.Color;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.Button;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.IOException;
-
-/**
- * The diary itself: a full-bleed page with the smallest possible chrome.
- *
- * <p>Upstream drew its own toolbar into the framebuffer, because it owned the
- * whole panel. Here the platform's widgets do that job — they are clearer to
- * use, and they adapt to system dark mode, touch exploration and text scaling
- * for free.
- */
+/** A full-page diary. A still press anywhere opens settings. */
 public class MainActivity extends Activity {
-
     private static final int REQUEST_SETTINGS = 1;
-
     private DiaryView diary;
-    private Button eraserButton;
+    private PenLayer penLayer;
+    private FrameLayout root;
+    private boolean settingsOpen;
+    private boolean engineStarted;
 
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
+    @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-
-        // Configure logging before anything else can fail, so the reason is
-        // recoverable even on a device whose logcat hides app tags.
         Logs.useFileSink(new java.io.File(getFilesDir(), "riddle.log"));
-
-        // Settings must be on disk before the engine reads them.
+        applyFullscreen();
+        Config config = new Config(this);
+        String settings;
         try {
-            Config.write(this);
-        } catch (IOException e) {
-            Logs.e("could not write settings", e);
+            settings = config.engineSettings(this);
+        } catch (ApiKey.Invalid invalid) {
+            Toast.makeText(this, invalid.getMessage(), Toast.LENGTH_LONG).show();
+            settings = config.sharedSettings(this);
+        } catch (Exception ex) {
+            Toast.makeText(this, "Could not open the saved key. Check the oracle in Settings.", Toast.LENGTH_LONG).show();
+            Logs.i("Oracle key read failed: " + ex.getClass().getSimpleName());
+            settings = config.sharedSettings(this);
+        }
+        try {
+            if (Config.needsMigration(this)) config.save(this);
+            deleteFile("riddle.env");
+        } catch (Exception ex) {
+            Logs.i("Oracle migration failed: " + ex.getClass().getSimpleName());
         }
 
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.WHITE);
-
-        diary = new DiaryView(this);
-        diary.setOnFiveFingerTap(new Runnable() {
-            @Override
-            public void run() {
-                openSettings();
+        root = new FrameLayout(this) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                // The selected page fills this container. Record ink before the vendor
+                // surface can consume or modify events for its fast preview.
+                if (penLayer == null) return super.dispatchTouchEvent(event);
+                diary.onTouchEvent(event);
+                super.dispatchTouchEvent(event);
+                return true;
             }
-        });
-        root.addView(diary, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        root.addView(buildToolbar(), toolbarParams());
-
+        };
+        root.setBackgroundColor(Color.WHITE);
+        diary = new DiaryView(this);
+        diary.setOnHoldForSettings(this::openSettings);
+        penLayer = PenLayer.create(this);
+        View pageView = diary;
+        if (penLayer != null) {
+            diary.setPenLayer(penLayer);
+            pageView = penLayer.view();
+        }
+        root.addView(pageView, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
 
         if (!DiaryView.nativeReady) {
-            Logs.e("libriddle did not load");
             showFatal(getString(R.string.native_missing));
             return;
         }
-
-        DiaryView.nativeCreate(
-                Config.configFile(this).getAbsolutePath(),
-                diary,
-                getFilesDir().getAbsolutePath(),
-                getCacheDir().getAbsolutePath());
-
-        // The view exists but has not been laid out yet; the engine's opening
-        // page is drawn now so the first onDraw has something to show.
-        DiaryView.nativeStart();
+        engineStarted = DiaryView.nativeCreate(settings, diary,
+                getFilesDir().getAbsolutePath(), getCacheDir().getAbsolutePath());
+        if (engineStarted) DiaryView.nativeStart();
+        else showFatal("The diary could not open.");
     }
 
-    /**
-     * Two buttons, bottom-right, floating over the page. Kept deliberately
-     * understated: the diary is a page of paper, not a form.
-     */
-    private View buildToolbar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.END);
-
-        eraserButton = new Button(this);
-        eraserButton.setText(R.string.eraser);
-        eraserButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean on = !diary.isEraserMode();
-                diary.setEraserMode(on);
-                eraserButton.setText(on ? R.string.eraser_on : R.string.eraser);
-            }
-        });
-
-        Button settings = new Button(this);
-        settings.setText(R.string.settings);
-        settings.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openSettings();
-            }
-        });
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMarginStart(dp(4));
-        bar.addView(eraserButton, lp);
-        bar.addView(settings, lp);
-        return bar;
-    }
-
-    private FrameLayout.LayoutParams toolbarParams() {
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.BOTTOM | Gravity.END;
-        lp.setMargins(dp(8), dp(8), dp(8), dp(8));
-        return lp;
-    }
-
-    private int dp(int value) {
-        return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics());
+    private void applyFullscreen() {
+        if (Config.fullscreen(this)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            getWindow().getDecorView().setSystemUiVisibility(0);
+        }
     }
 
     private void openSettings() {
+        if (settingsOpen || isFinishing()) return;
+        settingsOpen = true;
         startActivityForResult(new Intent(this, SettingsActivity.class), REQUEST_SETTINGS);
     }
 
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+    @Override protected void onResume() {
+        super.onResume();
+        applyFullscreen();
+        if (diary != null) diary.resumeInput();
+    }
+
+    @Override protected void onPause() {
+        if (diary != null) diary.pauseInput();
+        super.onPause();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_SETTINGS && resultCode == RESULT_OK) {
-            // The engine reads its configuration once, at startup, so applying
-            // new settings means opening the diary again. Recreating the
-            // activity also re-reads the settings file from scratch.
+        if (requestCode != REQUEST_SETTINGS) return;
+        settingsOpen = false;
+        if (resultCode == RESULT_OK) {
             Toast.makeText(this, R.string.settings_applied, Toast.LENGTH_SHORT).show();
             recreate();
         }
     }
 
-    @Override
-    protected void onDestroy() {
+    @Override protected void onDestroy() {
+        if (diary != null) diary.dispose();
+        if (penLayer != null) penLayer.release();
+        if (engineStarted) DiaryView.nativeDestroy();
         super.onDestroy();
-        if (DiaryView.nativeReady) {
-            DiaryView.nativeDestroy();
-        }
     }
 
-    /**
-     * Replace the page with an explanation when the engine cannot run at all.
-     *
-     * <p>Nothing else in this activity can draw, so this is the only signal the
-     * writer gets; it must not itself depend on the engine or on resources.
-     */
+    private int dp(int value) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics());
+    }
+
     private void showFatal(String message) {
         TextView tv = new TextView(this);
         tv.setText(message);
@@ -168,7 +134,6 @@ public class MainActivity extends Activity {
         tv.setBackgroundColor(Color.WHITE);
         tv.setTextColor(Color.BLACK);
         tv.setGravity(Gravity.CENTER);
-        ((ViewGroup) diary.getParent()).addView(tv, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(tv, new FrameLayout.LayoutParams(-1, -1));
     }
 }

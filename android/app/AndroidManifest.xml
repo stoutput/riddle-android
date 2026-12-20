@@ -42,6 +42,7 @@
             android:name=".SettingsActivity"
             android:exported="false"
             android:label="@string/settings"
+            android:theme="@style/Theme.Riddle"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|uiMode"
             android:windowSoftInputMode="adjustResize" />
     </application>

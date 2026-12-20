@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="?android:attr/actionBarSize"
+    style="@style/Toolbar">
+    <TextView
+        android:ellipsize="end"
+        android:id="@+id/toolbar_title"
+        android:paddingLeft="12dp"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:maxLines="1"
+        android:layout_weight="1"
+        style="@style/Toolbar_Title"/>
+</LinearLayout>

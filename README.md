@@ -22,7 +22,7 @@ No screen glow, no keyboard, no chat UI. Just ink appearing on paper.
  pen (MotionEvent, full stylus pressure)
    │ strokes
    ▼
- riddle ── idle 2.8s → commit page → PNG ──► oracle (any OpenAI-compatible
+ riddle ── idle 2.8s → fade → commit PNG ─► oracle (any OpenAI-compatible
    │                                          endpoint, streams the reply
    ▼                                          sentence by sentence)
  strokes (Dancing Script → thinned to single-pixel pen paths → traced)
@@ -32,8 +32,13 @@ No screen glow, no keyboard, no chat UI. Just ink appearing on paper.
 ```
 
 A pen stroke is drawn the moment it arrives, at the hardware event rate. When
-you stop writing for ~2.8s the page is committed: the ink is rasterized to a
-small grayscale PNG and sent to a vision model, and the reply comes back as
+you stop writing for ~2.8s the ink starts fading, provided the strokes span
+at least 24 page pixels in total. Each stroke contributes its width or height,
+whichever is larger, excluding pen thickness. Taps and smaller marks stay on
+the page until you write more. If you resume writing during
+the fade or within 900 ms of the last fade frame, the entire page returns.
+After that pause the diary converts the original ink to a small grayscale PNG
+and sends it to a vision model. The reply comes back as
 text that is then *written* — rasterized in Dancing Script, thinned to
 single-pixel skeletons with Zhang–Suen, traced into ordered polylines, and
 replayed stroke by stroke so it looks written rather than printed.
@@ -49,8 +54,9 @@ The diary is a page of paper, not an app with a chat log:
   a local server. Pure-Rust HTTPS via `ureq` + `rustls`, no extra libraries.
   There is no built-in `pi`/Node backend: an Android app sandbox cannot host a
   resident Node process.
-- **No e-ink waveform handling.** This draws to an LCD or OLED panel, so every
-  update is a plain repaint.
+- **Hardware handwriting on supported e-ink tablets.** The vendor pen layer
+  draws stylus strokes directly and the diary synchronizes the panel when it
+  erases or fades. Finger input uses software painting.
 - **No takeover mode.** The diary is an ordinary app; it does not stop the rest
   of the system or own the power button.
 
@@ -81,19 +87,19 @@ leaves the device, and there is no telemetry.
 | Write, then rest the pen | The diary drinks your ink and Tom replies |
 | Write *"show me what I wrote about…"* | The remembered page rises through the paper |
 | Write *"what do you remember?"* | Tom answers with a handwritten index |
-| Use the eraser tip, or the **Erase** button | Rub ink out (erased ink is also forgotten) |
+| Flip the pen or use its eraser button | Rub ink out (erased ink is also forgotten) |
+| Write with a finger or stylus | Switch automatically between input modes |
 | Draw a large **?** | Summon the guide |
-| Hold the pen still for ~1.5s on the page | Open settings |
-| Tap five fingers at once | Open settings |
-| **Settings** button | Open settings |
+| Hold a finger or the pen still for ~1.5s on the page | Open settings |
 
-The guide is shown on first launch when no API key is set, so the diary
-explains itself instead of sitting blank.
+The guide is shown whenever the diary opens, with instructions for its gestures.
 
 ## Configuration
 
-All of it lives in the settings screen, and is stored in the app's private
-directory as a `KEY=value` file that the engine reads at startup:
+Tap **+** to add an oracle, the pencil to edit one, or a row to select the default.
+The editor saves the profile immediately, including the current default selection.
+**Cancel** on Settings discards only changes made since the last profile save or deletion. The app encrypts new keys with Android Keystore and passes
+the selected settings to the engine in memory.
 
 | Setting | Default |
 |---|---|
@@ -234,7 +240,7 @@ android/app/            the Android module
   src/.../DiaryView.java      the page: bitmap, scaling, MotionEvent decoding
   src/.../MainActivity.java   the page, plus the Erase and Settings buttons
   src/.../SettingsActivity.java  the oracle, memory, and forget-everything
-  src/.../Config.java         settings <-> the engine's KEY=value file
+  src/.../Config.java         settings <-> in-memory engine configuration
   src/.../Logs.java           logcat + the file sink
 .github/workflows/      tests.yml (every push), release.yml (on a version bump)
 scripts/                build-native.sh, build-apk.sh, make-debuggable-manifest.py

@@ -34,15 +34,18 @@ use jni::sys::{jboolean, jint, jstring, JNI_VERSION_1_6};
 use jni::{JNIEnv, JavaVM};
 
 use app::{App, Host, PenSample, Tool};
+use fb::BBox;
 
 /// Messages the UI thread sends to the engine thread.
 enum Cmd {
+    BeginStroke,
     Input(PenSample),
     PenUp,
+    Contact(bool),
+    HardwareWriting(i32),
     /// The view is ready to display the page.
     Start,
     Forget,
-    Stop,
 }
 
 struct Shared {
@@ -51,7 +54,16 @@ struct Shared {
     ready: Condvar,
     running: AtomicBool,
     /// The most recent finished frame, waiting for the UI thread to collect it.
-    pixels: Mutex<Option<Vec<u16>>>,
+    pixels: Mutex<Frame>,
+    engine: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Frame {
+    pixels: Vec<i32>,
+    handoff: i32,
+    redraw_on_lift: bool,
+    region: BBox,
 }
 
 /// Take a lock, ignoring poisoning.
@@ -80,7 +92,8 @@ fn shared() -> &'static Arc<Shared> {
             cmds: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             running: AtomicBool::new(false),
-            pixels: Mutex::new(None),
+            pixels: Mutex::new(Frame::default()),
+            engine: Mutex::new(None),
         })
     })
 }
@@ -110,20 +123,6 @@ impl AndroidHost {
         report(&mut env, "postInvalidateOnAnimation", res)
     }
 
-    fn open_settings(&self) -> bool {
-        let mut env = match self.vm.attach_current_thread_as_daemon() {
-            Ok(e) => e,
-            Err(e) => {
-                log_error(&format!("attach failed: {e}"));
-                return false;
-            }
-        };
-        let res = env
-            .call_method(&self.view, "onRiddleOpenSettings", "()V", &[])
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-        report(&mut env, "onRiddleOpenSettings", res)
-    }
 }
 
 /// Shared tail for the two callbacks: pending Java exceptions are described and
@@ -159,9 +158,6 @@ fn report(env: &mut JNIEnv, what: &str, res: Result<(), String>) -> bool {
 }
 
 impl Host for AndroidHost {
-    fn on_open_settings(&self) {
-        self.open_settings();
-    }
     fn request_repaint(&self) {
         self.post_invalidate();
     }
@@ -252,26 +248,26 @@ fn get_string(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(|v| v.into()).unwrap_or_default()
 }
 
-/// `nativeCreate(configPath, view, dataDir, cacheDir)`.
+/// `nativeCreate(settings, view, dataDir, cacheDir)`.
 ///
-/// `configPath` is the `KEY=value` store the settings screen wrote; `dataDir`
+/// `settings` is the `KEY=value` store passed in memory; `dataDir`
 /// and `cacheDir` are the app's private directories from `Context`. The engine
 /// thread is started here and runs until `nativeDestroy`.
 #[no_mangle]
 pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeCreate(
     mut env: JNIEnv,
     _class: JClass,
-    config_path: JString,
+    settings: JString,
     view: JObject,
     data_dir: JString,
     cache_dir: JString,
 ) -> jboolean {
-    let config_path = get_string(&mut env, &config_path);
+    let settings = get_string(&mut env, &settings);
     let data_dir = get_string(&mut env, &data_dir);
     let cache_dir = get_string(&mut env, &cache_dir);
 
     // Install the settings before anything reads them.
-    config::init_from_file(&config_path);
+    config::init_from_text(&settings, &data_dir, &cache_dir);
 
     let vm = match env.get_java_vm() {
         Ok(vm) => vm,
@@ -295,15 +291,16 @@ pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeCreate(
         return 1;
     }
 
-    // Keep the directories reachable through the same config table the ported
-    // modules already read from, so no module needs a new parameter.
-    std::env::set_var("RIDDLE_DATA_DIR", &data_dir);
-    std::env::set_var("RIDDLE_CACHE_DIR", &cache_dir);
-
-    std::thread::Builder::new()
+    let engine = std::thread::Builder::new()
         .name("riddle-engine".into())
-        .spawn(move || engine_main(host, sh))
-        .is_ok() as jboolean
+        .spawn(move || engine_main(host, sh));
+    match engine {
+        Ok(handle) => {
+            *lock(&shared().engine) = Some(handle);
+            1
+        }
+        Err(_) => { shared().running.store(false, Ordering::SeqCst); 0 }
+    }
 }
 
 fn engine_main(host: AndroidHost, sh: Arc<Shared>) {
@@ -324,6 +321,10 @@ fn engine_main(host: AndroidHost, sh: Arc<Shared>) {
     };
     host.log("riddle: the diary is open");
 
+    let mut pending_damage = BBox::empty();
+    let mut hardware_writing = false;
+    let mut handoff = 0;
+
     while sh.running.load(Ordering::SeqCst) {
         // Drain everything queued before this tick, so input and commands are
         // applied in order and the state machine sees the latest pen position.
@@ -335,18 +336,16 @@ fn engine_main(host: AndroidHost, sh: Arc<Shared>) {
             match cmd {
                 Cmd::Start => {
                     app.start();
-                    // Stage the opening sheet at once. The UI has nothing to
-                    // show until a frame arrives, and when the guide is drawn
-                    // there may be no animation tick to produce one later.
-                    *lock(&sh.pixels) = Some(app.pixels().to_vec());
-                    host.request_repaint();
                 }
+                Cmd::BeginStroke => app.begin_stroke(),
                 Cmd::Input(s) => app.push_input(s),
                 Cmd::PenUp => app.pen_up(),
-                Cmd::Forget => app.forget_everything(),
-                Cmd::Stop => {
-                    sh.running.store(false, Ordering::SeqCst);
+                Cmd::Contact(down) => app.set_contact_down(down),
+                Cmd::HardwareWriting(sequence) => {
+                    hardware_writing = sequence == 0;
+                    handoff = sequence;
                 }
+                Cmd::Forget => app.forget_everything(),
             }
         }
 
@@ -357,10 +356,35 @@ fn engine_main(host: AndroidHost, sh: Arc<Shared>) {
         if app.is_ready() {
             let res = app.step(&host);
             if res.dirty {
-                // Stage the finished page. The clone is what makes the handoff
-                // race-free: the UI thread takes a whole frame rather than
-                // sharing the engine's live buffer.
-                *lock(&sh.pixels) = Some(app.pixels().to_vec());
+                pending_damage.union(res.region);
+            }
+            // Hardware ink is already on the panel. Keep capturing all pen
+            // samples, but publish one authoritative page when Java hands
+            // the panel back instead of copying a full bitmap per pen move.
+            if !hardware_writing && (handoff != 0 || !pending_damage.is_empty()) {
+                let mut frame = lock(&sh.pixels);
+                frame.region.union(pending_damage);
+                frame.redraw_on_lift = app.redraw_on_lift();
+                if handoff != 0 { frame.handoff = handoff; }
+                // Repack the union when a slow panel skipped a frame. The
+                // Java bitmap retains every pixel outside this rectangle.
+                if !frame.region.is_empty() {
+                    let (x, y, w, h) = frame.region.rect();
+                    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+                    frame.pixels.resize(w * h, 0);
+                    let page = app.pixels();
+                    for (row, dst) in frame.pixels.chunks_exact_mut(w).enumerate() {
+                        let start = (y + row) * fb::SCREEN_W + x;
+                        for (out, &pixel) in dst.iter_mut().zip(&page[start..start + w]) {
+                            // All page colors are grayscale. Use the six-bit green channel.
+                            let gray = ((pixel >> 5) & 63) as i32;
+                            *out = -0x1000000 | ((gray << 2 | gray >> 4) * 0x010101);
+                        }
+                    }
+                }
+                pending_damage = BBox::empty();
+                handoff = 0;
+                drop(frame);
                 host.request_repaint();
             }
         }
@@ -387,63 +411,50 @@ pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeStart(
     sh.ready.notify_all();
 }
 
-/// `nativeCopyPixels(short[])` — fill the view's RGB565 array with the newest
-/// finished frame. Returns false when nothing new is waiting.
-///
-/// The frame handoff is a swap, not a lock held across the copy: the engine
-/// builds a frame off to the side and the UI thread takes it whole. Holding a
-/// lock here would put the UI thread and the engine in each other's way on
-/// every frame, for no benefit — a torn frame would just be replaced 8ms later.
-///
-/// `GetShortArrayElements` (rather than a critical section) because this is a
-/// bulk copy where the JVM's copy-in/copy-out would double the work, and
-/// pinning an array across a call that also takes a lock is the combination
-/// that deadlocks a moving collector.
+/// Copy only changed pixels. The handoff flag acknowledges every input
+/// command preceding the end of a hardware session, even for an empty tap.
 #[no_mangle]
 pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeCopyPixels(
-    mut env: JNIEnv,
-    _obj: JClass,
-    out: jni::objects::JShortArray,
+    env: JNIEnv,
+    _class: JClass,
+    out: jni::objects::JIntArray,
+    bounds: jni::objects::JIntArray,
 ) -> jboolean {
-    if out.is_null() {
-        return 0; // JNI_FALSE
+    let mut frame = lock(&shared().pixels);
+    let mut info = [0; 6];
+    if !frame.region.is_empty() {
+        let (x, y, w, h) = frame.region.rect();
+        info = [x, y, w, h, 0, 0];
+        if env.set_int_array_region(&out, 0, &frame.pixels).is_err() { return 0; }
+    } else if frame.handoff == 0 {
+        return 0;
     }
-    let len = match env.get_array_length(&out) {
-        Ok(l) if l > 0 => l as usize,
-        _ => return 0,
-    };
-    let pending: Option<Vec<u16>> = lock(&shared().pixels).take();
-    let Some(src) = pending else { return 0 };
+    info[4] = frame.handoff;
+    info[5] = frame.redraw_on_lift as i32;
+    if env.set_int_array_region(&bounds, 0, &info).is_err() { return 0; }
+    frame.region = BBox::empty();
+    frame.handoff = 0;
+    1
+}
 
-    let guard = match unsafe {
-        env.get_array_elements(&out, jni::objects::ReleaseMode::NoCopyBack)
-    } {
-        Ok(g) => g,
-        Err(e) => {
-            log_error(&format!("nativeCopyPixels: {e}"));
-            // Put the frame back: dropping it would leave the view blank until
-            // the next animation tick, and an idle page draws none.
-            *lock(&shared().pixels) = Some(src);
-            return 0;
-        }
-    };
-    // The array is deliberately over-sized by the view if it ever changes
-    // geometry; copy what fits rather than panicking.
-    let n = src.len().min(len);
-    let dst: &mut [u16] =
-        unsafe { std::slice::from_raw_parts_mut(guard.as_ptr() as *mut u16, n) };
-    for (d, v) in dst.iter_mut().zip(src.iter()) {
-        // RGB565 little-endian, the byte order `put_px` writes into the
-        // engine's own buffer, so Android reads the same colours upstream's
-        // panel did.
-        *d = v.to_le();
-    }
-    1 // JNI_TRUE
+#[no_mangle]
+pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeSetContact(
+    _env: JNIEnv, _class: JClass, down: jboolean,
+) {
+    lock(&shared().cmds).push_back(Cmd::Contact(down != 0));
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeSetHardwareWriting(
+    _env: JNIEnv, _class: JClass, sequence: jint,
+) {
+    lock(&shared().cmds).push_back(Cmd::HardwareWriting(sequence));
 }
 
 /// `nativeInput(action, x, y, pressure, toolType)`.
 ///
-/// `action` is 0=down/move, 1=up/cancel; `toolType` is 0=pen, 1=eraser.
+/// `action` is 0=sample, 1=up/cancel, 2=first sample of a confirmed drag.
+/// `toolType` is 0=pen, 1=eraser.
 #[no_mangle]
 pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeInput(
     _env: JNIEnv,
@@ -459,14 +470,17 @@ pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeInput(
         y,
         pressure: pressure.clamp(0, 4096),
         tool: if tool == 1 { Tool::Eraser } else { Tool::Pen },
-        touching: action == 0,
+        touching: action != 1,
     };
     let sh = shared();
     let mut q = lock(&sh.cmds);
+    if action == 2 {
+        q.push_back(Cmd::BeginStroke);
+    }
     q.push_back(Cmd::Input(sample));
     // A release is also pushed as an explicit pen-up so the ink stroke is
     // closed even if the release sample is filtered out upstream.
-    if action != 0 {
+    if action == 1 {
         q.push_back(Cmd::PenUp);
     }
 }
@@ -481,9 +495,13 @@ pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeForget(_env: J
 #[no_mangle]
 pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeDestroy(_env: JNIEnv, _class: JClass) {
     let sh = shared();
-    lock(&sh.cmds).push_back(Cmd::Stop);
     sh.running.store(false, Ordering::SeqCst);
     sh.ready.notify_all();
+    if let Some(handle) = lock(&sh.engine).take() {
+        let _ = handle.join();
+    }
+    lock(&sh.cmds).clear();
+    *lock(&sh.pixels) = Frame::default();
 }
 
 /// Run one oracle turn against a PNG and return the reply. Mirrors upstream's
@@ -494,15 +512,20 @@ pub extern "C" fn Java_com_stoutput_riddleandroid_DiaryView_nativeOracleTest(
     mut env: JNIEnv,
     _class: JClass,
     png_path: JString,
+    settings: JString,
 ) -> jstring {
     let path = get_string(&mut env, &png_path);
-    let store = memory::MemoryStore::open();
-    let oracle = match oracle::Oracle::spawn(store.is_some()) {
+    let draft = config::Config::parse(&get_string(&mut env, &settings));
+    let oracle = match oracle::HttpOracle::configured(false, |k| draft.get(k).map(str::to_owned)) {
         Ok(o) => o,
         Err(e) => return new_string(&mut env, &format!("oracle spawn failed: {e}")),
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    oracle.ask(&path, &app::build_ctx(&store), tx);
+    let png = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return new_string(&mut env, "Could not read test page"),
+    };
+    oracle.ask(&png, &oracle::TurnContext::default(), tx);
     let mut got = String::new();
     loop {
         match rx.recv() {
